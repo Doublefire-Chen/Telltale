@@ -17,8 +17,29 @@ import (
 	"github.com/Doublefire-Chen/Telltale/internal/version"
 )
 
+// timeouts bounds how long the Agent waits on the Dashboard.
+type timeouts struct {
+	// request bounds one request, from dialing to reading the status code.
+	request time.Duration
+	// pingAfter and ping are the HTTP/2 health check: when nothing has
+	// arrived on a connection for pingAfter, send a PING, and close the
+	// connection if no answer arrives within ping. Without it a connection
+	// that dies silently (the Host's IPv6 prefix is renumbered, a NAT entry
+	// expires) keeps taking Reports until the kernel gives up retransmitting,
+	// about 15 minutes on Linux, and the Host looks Offline all that time.
+	pingAfter, ping time.Duration
+}
+
+// defaultTimeouts lets a dead connection cost about ten seconds of Reports:
+// a healthy connection answers every Report, so it is never idle long enough
+// to be pinged at the default interval.
+var defaultTimeouts = timeouts{
+	request:   10 * time.Second,
+	pingAfter: 5 * time.Second,
+	ping:      5 * time.Second,
+}
+
 const (
-	requestTimeout = 10 * time.Second
 	// maxDrain bounds how much of a response is read (and discarded) so the
 	// connection can be reused.
 	maxDrain = 4 << 10
@@ -88,10 +109,10 @@ func newSender(dashboardURL, token string, interval time.Duration, release strin
 		build:       version.Build,
 		collector:   collector,
 		logger:      logger,
-		client:      newClient(rootCAs, "tcp"),
+		client:      newClient(rootCAs, "tcp", defaultTimeouts),
 		infoChannels: []*infoChannel{
-			{family: "tcp4", client: newClient(rootCAs, "tcp4")},
-			{family: "tcp6", client: newClient(rootCAs, "tcp6")},
+			{family: "tcp4", client: newClient(rootCAs, "tcp4", defaultTimeouts)},
+			{family: "tcp6", client: newClient(rootCAs, "tcp6", defaultTimeouts)},
 		},
 		now:             time.Now,
 		hostInfoCheck:   hostInfoCheckEvery,
@@ -103,9 +124,12 @@ func newSender(dashboardURL, token string, interval time.Duration, release strin
 // newClient returns an HTTP client that talks only to the Dashboard: it
 // prefers HTTP/2, never follows redirects, and keeps no cookies. network is
 // "tcp", or "tcp4"/"tcp6" to force one IP family.
-func newClient(rootCAs *x509.CertPool, network string) *http.Client {
+func newClient(rootCAs *x509.CertPool, network string, t timeouts) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.ForceAttemptHTTP2 = true
+	// Over HTTP/1.1 a timed-out request closes its connection; over HTTP/2
+	// the connection is shared and stays, so it needs its own health check.
+	tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: t.pingAfter, PingTimeout: t.ping}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	tr.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
 		return dialer.DialContext(ctx, network, addr)
@@ -115,7 +139,7 @@ func newClient(rootCAs *x509.CertPool, network string) *http.Client {
 	}
 	return &http.Client{
 		Transport: tr,
-		Timeout:   requestTimeout,
+		Timeout:   t.request,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

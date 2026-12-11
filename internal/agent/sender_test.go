@@ -455,3 +455,133 @@ func TestLogsRejectionOnceAndKeepsInterval(t *testing.T) {
 		t.Fatalf("%d Reports took %v at a 20ms interval", len(reports), elapsed)
 	}
 }
+
+// silencingProxy forwards TCP connections to target until silence is called.
+// From then on the connections it already has go silent, as when the Host's
+// address is renumbered: writes into them still succeed, but nothing is
+// delivered either way and nothing closes them. Later connections work.
+type silencingProxy struct {
+	ln     net.Listener
+	target string
+	mu     sync.Mutex
+	conns  []*atomic.Bool // one per connection: true once silenced
+}
+
+func newSilencingProxy(t *testing.T, target string) *silencingProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &silencingProxy{ln: ln, target: target}
+	t.Cleanup(func() { ln.Close() })
+	go p.serve(t)
+	return p
+}
+
+func (p *silencingProxy) serve(t *testing.T) {
+	for {
+		in, err := p.ln.Accept()
+		if err != nil {
+			return
+		}
+		out, err := net.Dial("tcp", p.target)
+		if err != nil {
+			in.Close()
+			continue
+		}
+		t.Cleanup(func() { in.Close(); out.Close() })
+		silent := new(atomic.Bool)
+		p.mu.Lock()
+		p.conns = append(p.conns, silent)
+		p.mu.Unlock()
+		go forwardUnlessSilent(out, in, silent)
+		go forwardUnlessSilent(in, out, silent)
+	}
+}
+
+// forwardUnlessSilent copies src to dst, dropping what it reads once silent.
+func forwardUnlessSilent(dst, src net.Conn, silent *atomic.Bool) {
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := src.Read(buf)
+		if err != nil {
+			return
+		}
+		if !silent.Load() {
+			dst.Write(buf[:n])
+		}
+	}
+}
+
+// silence makes every connection made so far go silent.
+func (p *silencingProxy) silence() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, c := range p.conns {
+		c.Store(true)
+	}
+}
+
+// TestRecoversFromSilentlyDeadConnection reports over HTTP/2 through a proxy,
+// then lets the connection die without being closed: the Agent must notice,
+// and resume reporting on a new connection well before the kernel would give up.
+func TestRecoversFromSilentlyDeadConnection(t *testing.T) {
+	var mu sync.Mutex
+	var silenced bool
+	oldConns := map[string]bool{} // proxy-side addresses of connections that went silent
+	resumed := make(chan struct{})
+	d := &fakeDashboard{}
+	d.respond = func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == v1.ReportPath {
+			mu.Lock()
+			if !silenced {
+				oldConns[r.RemoteAddr] = true
+			} else if !oldConns[r.RemoteAddr] {
+				select {
+				case <-resumed:
+				default:
+					close(resumed)
+				}
+			}
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+	srv := httptest.NewUnstartedServer(d)
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	proxy := newSilencingProxy(t, srv.Listener.Addr().String())
+	rootCAs := srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+
+	s := newSender("https://"+proxy.ln.Addr().String(), testToken, 20*time.Millisecond, "dev", &fakeCollector{}, nil, rootCAs)
+	short := timeouts{request: 100 * time.Millisecond, pingAfter: 100 * time.Millisecond, ping: 100 * time.Millisecond}
+	s.client = newClient(rootCAs, "tcp", short)
+	for _, ch := range s.infoChannels {
+		ch.client = newClient(rootCAs, ch.family, short)
+	}
+
+	var silencedAt time.Time
+	runUntil(t, s, d, func(reqs []received) bool {
+		if silencedAt.IsZero() {
+			if len(onPath(reqs, v1.ReportPath)) >= 3 {
+				// Silence the proxy first: a Report arriving after this
+				// on a connection we already knew is one that was in flight.
+				proxy.silence()
+				mu.Lock()
+				silenced = true
+				mu.Unlock()
+				silencedAt = time.Now()
+			}
+			return false
+		}
+		select {
+		case <-resumed:
+			return true
+		default:
+			return false
+		}
+	})
+	t.Logf("resumed %v after the connection went silent", time.Since(silencedAt).Round(time.Millisecond))
+}
